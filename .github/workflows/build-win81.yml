@@ -1,0 +1,118 @@
+name: Hachimi Edge pour Windows 8.1
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      TOOLCHAIN: nightly-2026-11-01
+      TARGET: x86_64-win7-windows-msvc
+      HACHIMI_IGNORE_DIRTY: "true"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Code source Hachimi Edge (commit fige)
+        uses: actions/checkout@v4
+        with:
+          repository: kairusds/Hachimi-Edge
+          ref: 3d69cb57b05311192091b12bb803d92d8a445b4c
+          fetch-depth: 0
+          path: hachimi
+
+      - name: Correctifs Windows 8.1
+        shell: python
+        run: |
+          from pathlib import Path
+
+          def patch(file, old, new):
+              p = Path("hachimi") / file
+              s = p.read_text(encoding="utf-8")
+              assert s.count(old) == 1, f"{file}: motif introuvable : {old!r}"
+              p.write_text(s.replace(old, new), encoding="utf-8", newline="\n")
+
+          smtc = "src/windows/smtc.rs"
+          # Si SMTC est indisponible, ne pas retenter (et recreer le raccourci) a chaque image
+          patch(smtc,
+                "static PENDING_BUTTON: AtomicU32 = AtomicU32::new(u32::MAX);\n",
+                "static PENDING_BUTTON: AtomicU32 = AtomicU32::new(u32::MAX);\n"
+                "static SMTC_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n")
+          patch(smtc,
+                "            if hwnd.0.is_null() { return; }\n",
+                "            if hwnd.0.is_null() { return; }\n"
+                "            if SMTC_UNAVAILABLE.swap(true, Ordering::AcqRel) { return; }\n")
+          patch(smtc,
+                "                    *smtc_guard = Some(smtc);\n",
+                "                    *smtc_guard = Some(smtc);\n"
+                "                    SMTC_UNAVAILABLE.store(false, Ordering::Release);\n")
+
+          # link.exe sous Windows : retirer le prefixe \\?\ ajoute par canonicalize
+          patch("build.rs",
+                'println!("cargo:rustc-cdylib-link-arg=/DEF:{}", absolute_path.display());',
+                r'println!("cargo:rustc-cdylib-link-arg=/DEF:{}", absolute_path.display().to_string().trim_start_matches(r"\\?\"));')
+
+      - name: Dependances modifiees (identiques a la release officielle)
+        shell: bash
+        run: |
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$2" "$3"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          fetch egui https://github.com/emilk/egui.git 44cdd653e2317d300fb8a6c9c36b03f23991e803
+          fetch egui-directx11 https://github.com/Nekomaru-PKU/egui-directx11.git 903043939a076dc81e122a1c8451755bfb3979c8
+          sed -i 's/ui.set_min_width(ui.available_width());/\/\/ ui.set_min_width(ui.available_width());/' egui/crates/egui/src/containers/combo_box.rs
+          printf "\negui-directx11 = { path = '../egui-directx11' }\negui = { path = '../egui/crates/egui' }\negui_extras = { path = '../egui/crates/egui_extras' }\n" >> hachimi/Cargo.toml
+
+      - name: Rust nightly + sources de la bibliotheque standard
+        shell: bash
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-src
+
+      - name: Compilation
+        shell: bash
+        working-directory: hachimi
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo +"$TOOLCHAIN" build -Z build-std --target "$TARGET" --release
+
+      - name: Controle des imports (API absentes de Windows 8.1)
+        shell: bash
+        run: |
+          python -m pip install -q pefile
+          cat > check.py <<'PY'
+          import sys, pefile
+          BAD = {
+              "ProcessPrng", "SetThreadDescription", "GetThreadDescription",
+              "GetDpiForWindow", "GetDpiForSystem", "GetDpiForMonitorInternal",
+              "SetThreadDpiAwarenessContext", "SetProcessDpiAwarenessContext",
+              "GetSystemMetricsForDpi", "AdjustWindowRectExForDpi",
+              "VirtualAlloc2", "MapViewOfFile3", "IsWow64Process2",
+              "CreatePseudoConsole", "GetTempPath2W",
+          }
+          pe = pefile.PE(sys.argv[1])
+          found = []
+          for table in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
+              for entry in getattr(pe, table, []):
+                  dll = entry.dll.decode()
+                  for imp in entry.imports:
+                      name = imp.name.decode() if imp.name else f"#{imp.ordinal}"
+                      print(table.split("_")[-2], dll, name)
+                      if name in BAD:
+                          found.append(f"{dll}!{name}")
+          if found:
+              sys.exit("Imports incompatibles : " + ", ".join(found))
+          print("Aucun import de la liste noire.")
+          PY
+          mkdir out
+          cp "hachimi/target/$TARGET/release/hachimi.dll" out/
+          python check.py out/hachimi.dll | tee out/imports.txt
+          sha256sum out/hachimi.dll | tee out/SHA256.txt
+
+      - name: Telechargement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hachimi-win81
+          path: out/
